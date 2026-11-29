@@ -1347,7 +1347,10 @@ std::unique_ptr<P2PGame> P2PGame::connect(const ConnectOptions &opts) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
 
     auto ctx = std::make_shared<SignalCtx>();
-    auto ws = std::make_shared<rtc::WebSocket>();
+    rtc::WebSocketConfiguration wsConfig;
+    if (!opts.caCertificates.empty())
+        wsConfig.caCertificatePemFile = opts.caCertificates;
+    auto ws = std::make_shared<rtc::WebSocket>(wsConfig);
 
     ws->onOpen([ctx] {
         std::lock_guard<std::mutex> lock(ctx->m);
