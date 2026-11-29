@@ -45,6 +45,8 @@ trusted_proxies = ["127.0.0.1"]
 [security]
 allowed_origins = [
   "https://$DOMAIN", "https://$DOMAIN:4443",
+  "https://neuromancer.github.io",
+  "https://fireflyk64.github.io",
 ]
 max_ws_message_bytes = 1048576
 

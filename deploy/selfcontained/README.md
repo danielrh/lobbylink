@@ -144,3 +144,31 @@ relay candidate pair gets selected when direct paths are blocked.
   restart drops active TURN allocations and a LobbyLink restart clears
   its in-memory rooms. Verify a join with forced TURN afterward.
 - Cert renewals: automatic (certbot deploy hook installed by step 1).
+
+## Update the GitHub Pages allowlist on an existing server
+
+Fresh installs from this checkout include `https://neuromancer.github.io`
+and `https://fireflyk64.github.io` in `[security].allowed_origins`.
+To add both origins and restart LobbyLink on
+`pqrstuvw.xyz`, run this from the local checkout. Use the corresponding
+SSH login for another self-contained deployment.
+
+```bash
+ssh danielrh@pqrstuvw.xyz 'export XDG_RUNTIME_DIR=/run/user/$(id -u)
+python3 - "$HOME/lobbylink/config.toml" &&
+systemctl --user restart lobbylink &&
+systemctl --user is-active lobbylink' < deploy/selfcontained/update-allowed-origins.py
+```
+
+The script keeps the existing entries, adds any missing origins, and
+prints the backup path when it changes the file.
+The restart clears active rooms.
+
+```bash
+for host in neuromancer.github.io fireflyk64.github.io; do
+  curl -fsS -D - -o /dev/null -H "Origin: https://$host" \
+    https://pqrstuvw.xyz/lobbylink/config.json | grep -i "^access-control-allow-origin: https://$host"
+done
+```
+
+Expect one `Access-Control-Allow-Origin` header for each origin.

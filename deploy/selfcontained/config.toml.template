@@ -16,6 +16,8 @@ allowed_origins = [
   "https://__DOMAIN__", "https://__DOMAIN__:4443",
   "https://graphics.stanford.edu",
   "https://anderrh.github.io", "https://danielrh.github.io",
+  "https://neuromancer.github.io",
+  "https://fireflyk64.github.io",
   "http://localhost:5173", "http://127.0.0.1:5173",
 ]
 max_ws_message_bytes = 1048576
