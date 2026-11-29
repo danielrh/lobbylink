@@ -103,6 +103,10 @@ struct ConnectOptions {
     // without extra config; "" sends no Origin header (servers running
     // --allow-no-origin).
     std::optional<std::string> origin;
+    // Root certificates for a wss:// server: PEM text or a PEM file's
+    // path. Empty uses libdatachannel's own (the system's store with
+    // OpenSSL; a build on Mbed TLS has none and needs these).
+    std::string caCertificates;
     // Extra ICE servers, appended to the set issued by the server.
     std::vector<ICEServer> iceServers;
     // Force TURN relay (iceTransportPolicy "relay"); for TURN testing.

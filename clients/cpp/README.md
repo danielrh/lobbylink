@@ -111,6 +111,12 @@ sharing one token file steal each other's slot. Or capture
 `ConnectOptions::resumeToken`; `claimPlayerId` claims a silent slot
 once the token is gone and the room's `claimAfter` has passed.
 
+A libdatachannel built on Mbed TLS has no root certificates of its own,
+so it cannot check a `wss://` server's certificate until you give it
+some: set `ConnectOptions::caCertificates` to PEM text (curl's
+`cacert.pem`, say) or a PEM file's path. Builds on OpenSSL use the
+system's store when it is empty.
+
 Native clients send an `Origin` header derived from the server URL
 (e.g. `https://host:port`), which production deployments accept without
 extra config. `ConnectOptions::origin` overrides it; set it to `""` to
