@@ -41,7 +41,14 @@ type Limits struct {
 	EmptyTTL time.Duration // destroy rooms with no active transports after this
 	MaxTTL   time.Duration // destroy any room this long after creation
 	MaxRooms int
+	// MaxRoomsPerOwner bounds the live rooms one owner (the server's
+	// key for a client address) has created; 0 means no bound.
+	MaxRoomsPerOwner int
 }
+
+// sweepEvery spaces the sweeps a create into a full table may run:
+// each one locks every room under the manager's lock.
+const sweepEvery = time.Second
 
 // Session identifies one joined player; the server keeps it alongside
 // the websocket and passes its fields to per-room operations.
@@ -66,16 +73,18 @@ type JoinResult struct {
 
 // Manager owns all rooms.
 type Manager struct {
-	mu     sync.Mutex
-	rooms  map[string]*Room
-	limits Limits
-	now    func() time.Time
+	mu        sync.Mutex
+	rooms     map[string]*Room
+	owned     map[string]map[string]*Room // owner -> code -> the live rooms it created
+	limits    Limits
+	lastSweep time.Time
+	now       func() time.Time
 }
 
 // NewManager creates a Manager. now is injectable for tests; pass
 // time.Now in production.
 func NewManager(limits Limits, now func() time.Time) *Manager {
-	return &Manager{rooms: make(map[string]*Room), limits: limits, now: now}
+	return &Manager{rooms: make(map[string]*Room), owned: make(map[string]map[string]*Room), limits: limits, now: now}
 }
 
 // RoomCount returns the number of live rooms.
@@ -101,6 +110,7 @@ type Room struct {
 
 	code  string
 	appID string
+	owner string // who created it ("" for none), for MaxRoomsPerOwner
 	opts  protocol.RoomOptions
 
 	started bool
@@ -118,10 +128,11 @@ func (r *Room) Code() string { return r.code }
 
 // Join handles the join message: it creates the room when absent and
 // create options are supplied, resumes a slot when resumeToken matches,
-// or occupies the lowest free slot. build is invoked with the result
+// or occupies the lowest free slot. A room it creates counts against
+// owner ("" for none) while it lives. build is invoked with the result
 // under the room lock and its return value is the first message
 // enqueued to conn.
-func (m *Manager) Join(appID, code, resumeToken string, create *protocol.RoomOptions, conn Conn, build func(*JoinResult) any) (*Session, error) {
+func (m *Manager) Join(owner, appID, code, resumeToken string, create *protocol.RoomOptions, conn Conn, build func(*JoinResult) any) (*Session, error) {
 	now := m.now()
 
 	m.mu.Lock()
@@ -131,8 +142,16 @@ func (m *Manager) Join(appID, code, resumeToken string, create *protocol.RoomOpt
 			m.mu.Unlock()
 			return nil, protocol.Errf(protocol.ErrCodeRoomNotFound, "room %q does not exist and no create options supplied", code)
 		}
+		if owner != "" && m.limits.MaxRoomsPerOwner > 0 && len(m.owned[owner]) >= m.limits.MaxRoomsPerOwner &&
+			!m.reclaimLocked(owner, now) {
+			m.mu.Unlock()
+			return nil, protocol.Errf(protocol.ErrCodeTooManyRooms, "too many rooms from this address")
+		}
 		if len(m.rooms) >= m.limits.MaxRooms {
-			m.gcLocked(now) // opportunistic sweep before rejecting
+			if now.Sub(m.lastSweep) >= sweepEvery {
+				m.lastSweep = now
+				m.gcLocked(now) // opportunistic sweep before rejecting
+			}
 			if len(m.rooms) >= m.limits.MaxRooms {
 				m.mu.Unlock()
 				return nil, protocol.Errf(protocol.ErrCodeTooManyRooms, "server room limit reached")
@@ -141,6 +160,7 @@ func (m *Manager) Join(appID, code, resumeToken string, create *protocol.RoomOpt
 		room = &Room{
 			code:         code,
 			appID:        appID,
+			owner:        owner,
 			opts:         *create,
 			slots:        make([]slot, create.MaxPlayers),
 			createdAt:    now,
@@ -152,6 +172,12 @@ func (m *Manager) Join(appID, code, resumeToken string, create *protocol.RoomOpt
 			now:        m.now,
 		}
 		m.rooms[code] = room
+		if owner != "" {
+			if m.owned[owner] == nil {
+				m.owned[owner] = make(map[string]*Room)
+			}
+			m.owned[owner][code] = room
+		}
 	}
 	room.mu.Lock()
 	m.mu.Unlock()
@@ -431,24 +457,58 @@ func (m *Manager) GC() int {
 
 func (m *Manager) gcLocked(now time.Time) int {
 	n := 0
-	for code, room := range m.rooms {
+	for _, room := range m.rooms {
 		room.mu.Lock()
 		expired := now.Sub(room.createdAt) >= m.limits.MaxTTL
 		empty := !room.emptySince.IsZero() && now.Sub(room.emptySince) >= m.limits.EmptyTTL
 		if expired || empty {
-			room.destroyed = true
-			for i := range room.slots {
-				if c := room.slots[i].conn; c != nil {
-					room.slots[i].conn = nil
-					c.Kick(protocol.ErrCodeRoomExpired, "room expired")
-				}
-			}
-			delete(m.rooms, code)
+			m.destroyLocked(room)
 			n++
 		}
 		room.mu.Unlock()
 	}
 	return n
+}
+
+// destroyLocked removes a room; both locks are held.
+func (m *Manager) destroyLocked(room *Room) {
+	room.destroyed = true
+	for i := range room.slots {
+		if c := room.slots[i].conn; c != nil {
+			room.slots[i].conn = nil
+			c.Kick(protocol.ErrCodeRoomExpired, "room expired")
+		}
+	}
+	delete(m.rooms, room.code)
+	if rooms := m.owned[room.owner]; rooms != nil {
+		delete(rooms, room.code)
+		if len(rooms) == 0 {
+			delete(m.owned, room.owner)
+		}
+	}
+}
+
+// reclaimLocked makes way for one more of owner's rooms by destroying
+// the one of its rooms that has had nobody in it longest: a loop that
+// creates rooms and leaves them recycles its own, and only an owner
+// whose every room is in use is refused. Reports whether one went.
+func (m *Manager) reclaimLocked(owner string, now time.Time) bool {
+	var oldest *Room
+	var since time.Time
+	for _, room := range m.owned[owner] {
+		room.mu.Lock()
+		if !room.emptySince.IsZero() && (oldest == nil || room.emptySince.Before(since)) {
+			oldest, since = room, room.emptySince
+		}
+		room.mu.Unlock()
+	}
+	if oldest == nil {
+		return false
+	}
+	oldest.mu.Lock()
+	m.destroyLocked(oldest)
+	oldest.mu.Unlock()
+	return true
 }
 
 // isCurrentLocked reports whether conn is the transport currently

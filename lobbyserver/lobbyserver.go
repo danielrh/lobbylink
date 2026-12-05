@@ -103,9 +103,10 @@ func FromInternal(cfg *config.Config, version string) (*Server, error) {
 	}
 	logger := NewLogger(cfg.Server.LogLevel)
 	mgr := lobby.NewManager(lobby.Limits{
-		EmptyTTL: cfg.Rooms.EmptyTTL,
-		MaxTTL:   cfg.Rooms.MaxTTL,
-		MaxRooms: cfg.Rooms.MaxRooms,
+		EmptyTTL:         cfg.Rooms.EmptyTTL,
+		MaxTTL:           cfg.Rooms.MaxTTL,
+		MaxRooms:         cfg.Rooms.MaxRooms,
+		MaxRoomsPerOwner: cfg.Rooms.MaxRoomsPerIP,
 	}, time.Now)
 	return &Server{
 		cfg:     cfg,

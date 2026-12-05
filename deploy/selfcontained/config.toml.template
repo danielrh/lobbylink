@@ -33,5 +33,8 @@ urls = ["stun:__DOMAIN__:3478", "turn:__DOMAIN__:3478?transport=udp", "turn:__DO
 empty_ttl = "300s"
 max_ttl = "24h"
 max_rooms = 10000
+# live rooms one client address (an IPv6 /64) may have created; its empty ones make way
+# for a new one first, so only an address with that many rooms in use is refused (0: no bound)
+max_rooms_per_ip = 64
 max_players_hard = 32
 claim_after = "40s"

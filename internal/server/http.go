@@ -164,7 +164,12 @@ func (s *Server) fromTrustedProxy(r *http.Request) bool {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	ip := net.ParseIP(host)
+	return s.trustedProxy(host)
+}
+
+// trustedProxy reports whether addr is one of trusted_proxies.
+func (s *Server) trustedProxy(addr string) bool {
+	ip := net.ParseIP(addr)
 	if ip == nil {
 		return false
 	}
@@ -176,16 +181,18 @@ func (s *Server) fromTrustedProxy(r *http.Request) bool {
 	return false
 }
 
-// clientIP returns the best-effort client address for logging: the
-// first X-Forwarded-For hop when the request comes from a trusted
-// proxy, otherwise the socket peer.
+// clientIP returns the client's address: when the request comes from a
+// trusted proxy, the last X-Forwarded-For hop that is not one of the
+// trusted proxies (a proxy appends the address it saw, and whatever
+// came before it is the client's to write), otherwise the socket peer.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.Server.BehindProxy && s.fromTrustedProxy(r) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first, _, ok := strings.Cut(xff, ","); ok {
-				return strings.TrimSpace(first)
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			hop := strings.TrimSpace(hops[i])
+			if hop != "" && !s.trustedProxy(hop) {
+				return hop
 			}
-			return strings.TrimSpace(xff)
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -193,4 +200,18 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// roomOwner is the key a client's rooms are counted under for
+// max_rooms_per_ip: its address, and for IPv6 its /64 (one host or
+// home network has a whole /64 to pick addresses from).
+func (s *Server) roomOwner(r *http.Request) string {
+	ip := net.ParseIP(s.clientIP(r))
+	if ip == nil {
+		return s.clientIP(r)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
