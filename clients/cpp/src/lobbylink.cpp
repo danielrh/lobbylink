@@ -53,6 +53,8 @@ constexpr std::size_t kMaxFramePayload = 64 * 1024;
 constexpr std::size_t kMaxReliableMessage = 16 * 1024 * 1024;
 constexpr std::uint32_t kMaxReassemblyChunks = 4096;
 constexpr std::size_t kMaxInflightMessages = 32;
+// The largest room a joined message may describe (the wire's u16).
+constexpr std::int64_t kMaxPlayers = 65535;
 constexpr auto kReassemblyTimeout = std::chrono::seconds(30);
 // Interval of the signaling WebSocket ping.
 constexpr auto kKeepaliveInterval = std::chrono::seconds(25);
@@ -248,6 +250,30 @@ std::string parseFrame(const std::uint8_t *buf, std::size_t len, Frame &out) {
     out.payload = buf + kFrameHeaderLen;
     out.payloadLen = payloadLen;
     return "";
+}
+
+// A string member of a message from the server or a peer, or fallback when
+// it is absent or of another type (json::value would throw).
+std::string stringField(const json &j, const char *key, const std::string &fallback) {
+    if (!j.is_object())
+        return fallback;
+    auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : fallback;
+}
+
+// Whether a joined message describes a room this client can hold: its
+// numbers size the roster and index it.
+bool validJoined(const json &j) {
+    auto isInt = [&](const char *key) {
+        auto it = j.find(key);
+        return it != j.end() && it->is_number_integer();
+    };
+    if (!j.is_object() || !isInt("selfId") || !isInt("maxPlayers") ||
+        !j.contains("players") || !j["players"].is_array())
+        return false;
+    const auto maxPlayers = j["maxPlayers"].get<std::int64_t>();
+    const auto selfId = j["selfId"].get<std::int64_t>();
+    return maxPlayers >= 1 && maxPlayers <= kMaxPlayers && selfId >= 0 && selfId < maxPlayers;
 }
 
 // Reassembler rebuilds chunked reliable messages from one sender, keyed
@@ -695,12 +721,18 @@ struct P2PGame::Impl {
         // Callers hold mu. The server sends all slots in id order.
         if (!players.is_array())
             return;
+        auto flag = [](const json &p, const char *key) {
+            auto it = p.find(key);
+            return it != p.end() && it->is_boolean() && it->get<bool>();
+        };
         for (const auto &p : players) {
-            int id = p.value("id", -1);
-            if (id < 0 || id >= int(roster.size()))
+            if (!p.is_object() || !p.contains("id") || !p["id"].is_number_integer())
                 continue;
-            roster[id].occupied = p.value("occupied", false);
-            roster[id].connected = p.value("connected", false);
+            auto id = p["id"].get<std::int64_t>();
+            if (id < 0 || id >= std::int64_t(roster.size()))
+                continue;
+            roster[size_t(id)].occupied = flag(p, "occupied");
+            roster[size_t(id)].connected = flag(p, "connected");
         }
     }
 
@@ -712,7 +744,17 @@ struct P2PGame::Impl {
         }
     }
 
+    // Whatever a message holds, it is logged and dropped rather than
+    // thrown: this runs on the WebSocket's thread and on connect's.
     void handleServerMessage(const json &msg) {
+        try {
+            dispatchServerMessage(msg);
+        } catch (const std::exception &e) {
+            warn(std::string("malformed server message: ") + e.what());
+        }
+    }
+
+    void dispatchServerMessage(const json &msg) {
         const std::string type = msg.value("type", "");
         if (type == "player-joined") {
             int playerId = msg.value("playerId", -1);
@@ -1103,7 +1145,7 @@ struct P2PGame::Impl {
         // null is the optional end-of-candidates marker.
         if (!cand.is_object())
             return;
-        std::string candidate = cand.value("candidate", "");
+        std::string candidate = stringField(cand, "candidate", "");
         if (candidate.empty())
             return;
         try {
@@ -1412,14 +1454,19 @@ std::unique_ptr<P2PGame> P2PGame::connect(const ConnectOptions &opts) {
                 ctx->backlog.push_back(std::move(msg));
                 return;
             } else {
-                const std::string type = msg.value("type", "");
-                if (type == "joined") {
+                const std::string type = stringField(msg, "type", "");
+                if (type == "joined" && !validJoined(msg)) {
+                    ctx->failed = true;
+                    ctx->failCode = "invalid-message";
+                    ctx->failMsg = "server sent a malformed joined message";
+                    ctx->cv.notify_all();
+                } else if (type == "joined") {
                     ctx->joined = std::move(msg);
                     ctx->cv.notify_all();
                 } else if (type == "error") {
                     ctx->failed = true;
-                    ctx->failCode = msg.value("code", "internal");
-                    ctx->failMsg = msg.value("message", "");
+                    ctx->failCode = stringField(msg, "code", "internal");
+                    ctx->failMsg = stringField(msg, "message", "");
                     ctx->cv.notify_all();
                 }
                 // Anything else before "joined" is unexpected; ignore.
@@ -1488,11 +1535,13 @@ std::unique_ptr<P2PGame> P2PGame::connect(const ConnectOptions &opts) {
     // Joined: build the live game.
     auto game = std::unique_ptr<P2PGame>(new P2PGame());
     Impl *g = game->impl_.get();
-    g->code = joined.value("code", opts.code);
-    g->selfId = joined.value("selfId", 0);
-    g->maxPlayers = joined.value("maxPlayers", 0);
-    g->startedFlag = joined.value("started", false);
-    g->resumeToken = joined.value("resumeToken", "");
+    // (validJoined has checked selfId, maxPlayers and players.)
+    g->code = stringField(joined, "code", opts.code);
+    g->selfId = joined["selfId"].get<int>();
+    g->maxPlayers = joined["maxPlayers"].get<int>();
+    g->startedFlag = joined.contains("started") && joined["started"].is_boolean() &&
+                     joined["started"].get<bool>();
+    g->resumeToken = stringField(joined, "resumeToken", "");
     g->tokenFile = opts.tokenFile;
     g->ws = ws;
     g->ctx = ctx;
@@ -1512,8 +1561,8 @@ std::unique_ptr<P2PGame> P2PGame::connect(const ConnectOptions &opts) {
                         if (u.is_string())
                             ice.urls.push_back(u.get<std::string>());
             }
-            ice.username = s.value("username", "");
-            ice.credential = s.value("credential", "");
+            ice.username = stringField(s, "username", "");
+            ice.credential = stringField(s, "credential", "");
             g->iceServers.push_back(std::move(ice));
         }
     }
