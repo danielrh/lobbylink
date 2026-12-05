@@ -58,9 +58,13 @@ const FRAME_HEADER_LEN = 18;
 const CHUNK_PAYLOAD = 16 * 1024;
 /** A received frame may not carry more payload than this. */
 const MAX_FRAME_PAYLOAD = 64 * 1024;
-/** Send- and receive-side cap on one reliable message. */
+/** Send-side cap on one reliable message and receive-side aggregate per peer. */
 const MAX_RELIABLE_MESSAGE = 16 * 1024 * 1024;
 const MAX_REASSEMBLY_CHUNKS = 4096;
+/** Incomplete messages kept per peer, as the C++ client keeps them. */
+const MAX_INFLIGHT_MESSAGES = 32;
+/** The largest room a joined message may describe (the wire's u16). */
+const MAX_PLAYERS = 65535;
 const REASSEMBLY_TIMEOUT_MS = 30000;
 const MAX_BEST_EFFORT = 16000;
 /** Pause chunk sends above this bufferedAmount... */
@@ -233,6 +237,8 @@ function parseFrame(buf) {
 class Reassembler {
     constructor() {
         this.inflight = new Map();
+        /** Payload bytes held across every incomplete message of this peer. */
+        this.inflightBytes = 0;
     }
     /** Feed one frame; returns the full message when it completes. */
     push(frame) {
@@ -241,10 +247,17 @@ class Reassembler {
         let entry = this.inflight.get(frame.msgId);
         if (entry && entry.total !== frame.total) {
             // msgId reuse with different geometry: treat as a new message.
-            this.inflight.delete(frame.msgId);
+            this.drop(frame.msgId);
             entry = undefined;
         }
         if (!entry) {
+            // A peer gets MAX_RELIABLE_MESSAGE in all, however many msgIds it
+            // spreads it over.
+            if (this.inflight.size >= MAX_INFLIGHT_MESSAGES ||
+                frame.payload.byteLength > MAX_RELIABLE_MESSAGE - this.inflightBytes) {
+                warn("dropping a reliable message: too much incomplete from this peer");
+                return undefined;
+            }
             entry = {
                 total: frame.total,
                 chunks: new Array(frame.total),
@@ -255,19 +268,20 @@ class Reassembler {
             this.inflight.set(frame.msgId, entry);
         }
         if (entry.chunks[frame.seq] === undefined) {
+            if (frame.payload.byteLength > MAX_RELIABLE_MESSAGE - this.inflightBytes) {
+                warn("dropping oversized reliable message", entry.bytes, "bytes");
+                this.drop(frame.msgId);
+                return undefined;
+            }
             // Copy: the payload view aliases the transient receive buffer.
             entry.chunks[frame.seq] = frame.payload.slice();
             entry.received++;
             entry.bytes += frame.payload.byteLength;
-            if (entry.bytes > MAX_RELIABLE_MESSAGE) {
-                warn("dropping oversized reliable message", entry.bytes, "bytes");
-                this.inflight.delete(frame.msgId);
-                return undefined;
-            }
+            this.inflightBytes += frame.payload.byteLength;
         }
         if (entry.received < entry.total)
             return undefined;
-        this.inflight.delete(frame.msgId);
+        this.drop(frame.msgId);
         const out = new Uint8Array(entry.bytes);
         let off = 0;
         for (const chunk of entry.chunks) {
@@ -282,10 +296,39 @@ class Reassembler {
         for (const [msgId, entry] of this.inflight) {
             if (now - entry.startedAt > REASSEMBLY_TIMEOUT_MS) {
                 warn(`dropping incomplete reliable message ${msgId} (timeout)`);
-                this.inflight.delete(msgId);
+                this.drop(msgId);
             }
         }
     }
+    drop(msgId) {
+        const entry = this.inflight.get(msgId);
+        if (!entry)
+            return;
+        this.inflightBytes -= entry.bytes;
+        this.inflight.delete(msgId);
+    }
+}
+/** Whether a joined message describes a room this client can hold. */
+function validJoined(msg) {
+    return (typeof msg.code === "string" &&
+        Number.isInteger(msg.maxPlayers) &&
+        msg.maxPlayers >= 1 &&
+        msg.maxPlayers <= MAX_PLAYERS &&
+        Number.isInteger(msg.selfId) &&
+        msg.selfId >= 0 &&
+        msg.selfId < msg.maxPlayers &&
+        typeof msg.started === "boolean" &&
+        typeof msg.resumeToken === "string" &&
+        Array.isArray(msg.players) &&
+        msg.players.length <= msg.maxPlayers &&
+        msg.players.every((p) => typeof p === "object" &&
+            p !== null &&
+            Number.isInteger(p.id) &&
+            p.id >= 0 &&
+            p.id < msg.maxPlayers &&
+            typeof p.occupied === "boolean" &&
+            typeof p.connected === "boolean") &&
+        (msg.iceServers === undefined || Array.isArray(msg.iceServers)));
 }
 class PeerLink {
     constructor(playerId, initiator, config) {
@@ -468,6 +511,11 @@ export class P2PGame {
                     return;
                 }
                 if (msg.type === "joined") {
+                    // Its numbers end up in callers' pages and in array sizes.
+                    if (!validJoined(msg)) {
+                        fail(new LobbyError("invalid-message", "server sent a malformed joined message"));
+                        return;
+                    }
                     settled = true;
                     clearTimeout(timer);
                     resolve(new P2PGame(ws, msg, opts));
