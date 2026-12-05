@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -26,10 +27,19 @@ const (
 // and the send channel is never closed (shutdown is signaled via done),
 // so concurrent Enqueue is always safe.
 type wsClient struct {
-	conn *websocket.Conn
-	send chan any
-	done chan struct{}
-	once sync.Once
+	conn    *websocket.Conn
+	send    chan any
+	done    chan struct{}
+	once    sync.Once
+	session atomic.Pointer[lobby.Session] // the room seat it holds, if any
+}
+
+// touch counts traffic that is not a message (a ping frame) as the
+// seat's liveness.
+func (c *wsClient) touch() {
+	if sess := c.session.Load(); sess != nil {
+		sess.Room.Touch(sess.PlayerID, c)
+	}
 }
 
 func newWSClient(conn *websocket.Conn) *wsClient {
@@ -112,9 +122,20 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var client *wsClient
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// Origin was validated above against the configured allowlist.
 		InsecureSkipVerify: true,
+		// Native clients keep alive with ping frames, which carry no
+		// message: they count as liveness too, or a connected player's
+		// seat would be claimable once its peer links are up and
+		// signaling goes quiet.
+		OnPingReceived: func(context.Context, []byte) bool {
+			if client != nil {
+				client.touch()
+			}
+			return true
+		},
 	})
 	if err != nil {
 		s.log.Debug("ws accept failed", "err", err)
@@ -122,7 +143,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(s.cfg.Security.MaxWSMessageBytes)
 
-	client := newWSClient(conn)
+	client = newWSClient(conn)
 	go client.writeLoop()
 	defer client.shutdown()
 
@@ -179,6 +200,7 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 				continue
 			}
 			sess = newSess
+			client.session.Store(sess)
 		case protocol.TypeSignal:
 			if sess == nil {
 				client.Enqueue(protocol.Error{Type: protocol.TypeError, Code: protocol.ErrCodeNotJoined, Message: "join a room before signaling"})
@@ -191,6 +213,7 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 			if sess != nil {
 				sess.Room.Leave(sess.PlayerID, client)
 				sess = nil
+				client.session.Store(nil)
 			}
 		case protocol.TypePing:
 			// A keepalive: the traffic is its whole point (and Touch
