@@ -613,3 +613,39 @@ func TestRoomNotFoundOverWS(t *testing.T) {
 	send(t, a, `{"type":"claim-slot","code":"GHOST9","playerId":0}`)
 	expectError(t, a, protocol.ErrCodeRoomNotFound)
 }
+
+// TestPingFramesKeepSeat: a native client that keeps alive with WebSocket
+// ping frames, and sends no message, keeps its seat from being claimed.
+func TestPingFramesKeepSeat(t *testing.T) {
+	ts, _ := newTestServer(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	seat := func(code string) *websocket.Conn {
+		a := dial(t, ts, okOrigin)
+		send(t, a, `{"type":"join","code":"`+code+`","create":{"maxPlayers":2,"claimAfterMs":1500}}`)
+		expect(t, a, protocol.TypeJoined)
+		// (a reader, so that pongs and the server's messages are taken)
+		go func() {
+			for {
+				if _, _, err := a.Read(ctx); err != nil {
+					return
+				}
+			}
+		}()
+		return a
+	}
+	pinging := seat("PING01")
+	seat("QUIET01")
+	for end := time.Now().Add(2500 * time.Millisecond); time.Now().Before(end); time.Sleep(250 * time.Millisecond) {
+		if err := pinging.Ping(ctx); err != nil {
+			t.Fatalf("ping: %v", err)
+		}
+	}
+	c := dial(t, ts, okOrigin)
+	send(t, c, `{"type":"claim-slot","code":"PING01","playerId":0}`)
+	expectError(t, c, protocol.ErrCodeSlotNotClaimable)
+	// A seat silent for as long is claimable, as before.
+	d := dial(t, ts, okOrigin)
+	send(t, d, `{"type":"claim-slot","code":"QUIET01","playerId":0}`)
+	expect(t, d, protocol.TypeJoined)
+}
