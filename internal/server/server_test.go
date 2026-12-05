@@ -59,9 +59,10 @@ func newTestServer(t *testing.T, mutate func(*config.Config)) (*httptest.Server,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mgr := lobby.NewManager(lobby.Limits{
-		EmptyTTL: cfg.Rooms.EmptyTTL,
-		MaxTTL:   cfg.Rooms.MaxTTL,
-		MaxRooms: cfg.Rooms.MaxRooms,
+		EmptyTTL:         cfg.Rooms.EmptyTTL,
+		MaxTTL:           cfg.Rooms.MaxTTL,
+		MaxRooms:         cfg.Rooms.MaxRooms,
+		MaxRoomsPerOwner: cfg.Rooms.MaxRoomsPerIP,
 	}, time.Now)
 	ts := httptest.NewServer(New(&cfg, mgr, logger, "test").Handler())
 	t.Cleanup(ts.Close)
@@ -612,4 +613,76 @@ func TestRoomNotFoundOverWS(t *testing.T) {
 	expectError(t, a, protocol.ErrCodeRoomNotFound)
 	send(t, a, `{"type":"claim-slot","code":"GHOST9","playerId":0}`)
 	expectError(t, a, protocol.ErrCodeRoomNotFound)
+}
+
+func TestClientAddressBehindProxy(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BehindProxy = true
+	cfg.Server.TrustedProxies = []string{"127.0.0.1"}
+	s := New(&cfg, lobby.NewManager(lobby.Limits{MaxRooms: 1}, time.Now), slog.New(slog.NewTextHandler(io.Discard, nil)), "test")
+	req := func(remote string, xff ...string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		r.RemoteAddr = remote
+		for _, v := range xff {
+			r.Header.Add("X-Forwarded-For", v)
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		r    *http.Request
+		want string
+	}{
+		// The proxy appends what it saw; what the client wrote before it is not believed.
+		{req("127.0.0.1:5000", "6.6.6.6, 203.0.113.7"), "203.0.113.7"},
+		{req("127.0.0.1:5000", "6.6.6.6", "203.0.113.7, 127.0.0.1"), "203.0.113.7"},
+		{req("127.0.0.1:5000"), "127.0.0.1"},
+		// From anyone but a trusted proxy the header counts for nothing.
+		{req("198.51.100.1:5000", "203.0.113.7"), "198.51.100.1"},
+	} {
+		if got := s.clientIP(tc.r); got != tc.want {
+			t.Errorf("clientIP(%s, %v) = %s, want %s", tc.r.RemoteAddr, tc.r.Header.Values("X-Forwarded-For"), got, tc.want)
+		}
+	}
+	if got := s.roomOwner(req("[2001:db8:1:2:3:4:5:6]:5000")); got != "2001:db8:1:2::/64" {
+		t.Errorf("IPv6 owner = %s", got)
+	}
+	if got := s.roomOwner(req("198.51.100.1:5000")); got != "198.51.100.1" {
+		t.Errorf("IPv4 owner = %s", got)
+	}
+}
+
+// TestCreateLeaveLoopOverWS: one socket creating and leaving rooms in a
+// loop holds no more than max_rooms_per_ip of the table, and is never
+// refused for it (its own empty rooms make way).
+func TestCreateLeaveLoopOverWS(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.ListenHTTP = "127.0.0.1:0"
+	cfg.Security.AllowedOrigins = []string{okOrigin}
+	cfg.Rooms.MaxRoomsPerIP = 16
+	mgr := lobby.NewManager(lobby.Limits{
+		EmptyTTL:         cfg.Rooms.EmptyTTL,
+		MaxTTL:           cfg.Rooms.MaxTTL,
+		MaxRooms:         cfg.Rooms.MaxRooms,
+		MaxRoomsPerOwner: cfg.Rooms.MaxRoomsPerIP,
+	}, time.Now)
+	ts := httptest.NewServer(New(&cfg, mgr, slog.New(slog.NewTextHandler(io.Discard, nil)), "test").Handler())
+	t.Cleanup(ts.Close)
+	a := dial(t, ts, okOrigin)
+	for i := 0; i < 200; i++ {
+		send(t, a, `{"type":"join","code":"LOOP`+strconv.Itoa(1000+i)+`","create":{"maxPlayers":2}}`)
+		expect(t, a, protocol.TypeJoined)
+		send(t, a, `{"type":"leave"}`)
+	}
+	if n := mgr.RoomCount(); n > 16 {
+		t.Fatalf("one address holds %d rooms", n)
+	}
+	// With all 16 of the address's rooms in use, one more is refused.
+	for i := 0; i < 16; i++ {
+		c := dial(t, ts, okOrigin)
+		send(t, c, `{"type":"join","code":"BUSY`+strconv.Itoa(1000+i)+`","create":{"maxPlayers":2}}`)
+		expect(t, c, protocol.TypeJoined)
+	}
+	b := dial(t, ts, okOrigin)
+	send(t, b, `{"type":"join","code":"BUSY9999","create":{"maxPlayers":2}}`)
+	expectError(t, b, protocol.ErrCodeTooManyRooms)
 }

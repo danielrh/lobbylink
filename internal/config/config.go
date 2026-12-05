@@ -55,6 +55,7 @@ type Rooms struct {
 	EmptyTTL       time.Duration
 	MaxTTL         time.Duration
 	MaxRooms       int
+	MaxRoomsPerIP  int // live rooms one client address (an IPv6 /64) may have created; 0: no bound
 	MaxPlayersHard int
 	ClaimAfter     time.Duration
 	GCInterval     time.Duration
@@ -84,6 +85,7 @@ func Default() Config {
 			EmptyTTL:       5 * time.Minute,
 			MaxTTL:         24 * time.Hour,
 			MaxRooms:       10000,
+			MaxRoomsPerIP:  64,
 			MaxPlayersHard: 32,
 			ClaimAfter:     40 * time.Second,
 			GCInterval:     30 * time.Second,
@@ -135,6 +137,7 @@ func loadTOML(src string, cfg *Config) error {
 			b.duration("empty_ttl", &cfg.Rooms.EmptyTTL)
 			b.duration("max_ttl", &cfg.Rooms.MaxTTL)
 			b.intVal("max_rooms", &cfg.Rooms.MaxRooms)
+			b.intVal("max_rooms_per_ip", &cfg.Rooms.MaxRoomsPerIP)
 			b.intVal("max_players_hard", &cfg.Rooms.MaxPlayersHard)
 			b.duration("claim_after", &cfg.Rooms.ClaimAfter)
 			b.duration("gc_interval", &cfg.Rooms.GCInterval)
@@ -228,6 +231,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Rooms.MaxRooms < 1 {
 		return fmt.Errorf("max_rooms must be >= 1")
+	}
+	if c.Rooms.MaxRoomsPerIP < 0 {
+		return fmt.Errorf("max_rooms_per_ip must be >= 0")
 	}
 	if c.Rooms.EmptyTTL <= 0 || c.Rooms.MaxTTL <= 0 || c.Rooms.GCInterval <= 0 {
 		return fmt.Errorf("room TTLs and gc_interval must be positive")

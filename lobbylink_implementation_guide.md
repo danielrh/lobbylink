@@ -141,6 +141,7 @@ urls = ["stun:pqrstuvw.xyz:3478", "turn:pqrstuvw.xyz:3478?transport=udp", "turn:
 empty_ttl = "300s"
 max_ttl = "24h"
 max_rooms = 10000
+max_rooms_per_ip = 64 # live rooms one address (IPv6: its /64) created; its empty ones make way first; 0 = no bound
 max_players_hard = 32
 claim_after = "40s" # sole reclaim timer; silence-based, no required heartbeat
 default_reconnect_policy = "token-or-claim-after-timeout"

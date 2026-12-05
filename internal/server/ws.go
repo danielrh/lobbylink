@@ -128,7 +128,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// No explicit read cancellation on kick: the write loop closes the
 	// socket after flushing the kick error, which unblocks the reader.
-	sess := s.readLoop(r.Context(), client, origin)
+	sess := s.readLoop(r.Context(), client, origin, s.roomOwner(r))
 	if sess != nil {
 		sess.Room.Disconnect(sess.PlayerID, client)
 	}
@@ -146,7 +146,7 @@ func (s *Server) wsOriginAllowed(origin string) bool {
 
 // readLoop consumes client messages until the socket dies. It returns
 // the session (if any) so the caller can record the disconnect.
-func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) *lobby.Session {
+func (s *Server) readLoop(ctx context.Context, client *wsClient, origin, owner string) *lobby.Session {
 	var sess *lobby.Session
 	for {
 		typ, data, err := client.conn.Read(ctx)
@@ -173,7 +173,7 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 				client.Enqueue(protocol.Error{Type: protocol.TypeError, Code: protocol.ErrCodeAlreadyJoined, Message: "already in a room; send leave first"})
 				continue
 			}
-			newSess, err := s.joinOrClaim(msg, client, origin)
+			newSess, err := s.joinOrClaim(msg, client, origin, owner)
 			if err != nil {
 				client.Enqueue(protocol.ErrorMessage(err))
 				continue
@@ -200,7 +200,7 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 }
 
 // joinOrClaim enforces app policy and dispatches to the lobby.
-func (s *Server) joinOrClaim(msg *protocol.ClientMessage, client *wsClient, origin string) (*lobby.Session, error) {
+func (s *Server) joinOrClaim(msg *protocol.ClientMessage, client *wsClient, origin, owner string) (*lobby.Session, error) {
 	var app *config.App
 	if msg.AppID != "" {
 		app = s.cfg.AppByID(msg.AppID)
@@ -239,7 +239,7 @@ func (s *Server) joinOrClaim(msg *protocol.ClientMessage, client *wsClient, orig
 		}
 		opts = &resolved
 	}
-	return s.mgr.Join(msg.AppID, msg.Code, msg.ResumeToken, opts, client, build)
+	return s.mgr.Join(owner, msg.AppID, msg.Code, msg.ResumeToken, opts, client, build)
 }
 
 // buildJoined assembles the joined message, minting TURN credentials

@@ -129,7 +129,7 @@ func opts(maxPlayers int, mutate ...func(*protocol.RoomOptions)) *protocol.RoomO
 
 func mustJoin(t *testing.T, m *Manager, code string, create *protocol.RoomOptions, conn *fakeConn, token string) (*Session, *JoinResult) {
 	t.Helper()
-	sess, err := m.Join("", code, token, create, conn, passthrough)
+	sess, err := m.Join("", "", code, token, create, conn, passthrough)
 	if err != nil {
 		t.Fatalf("join %s failed: %v", code, err)
 	}
@@ -193,7 +193,7 @@ func TestCreateAndJoinBasics(t *testing.T) {
 
 func TestJoinWithoutCreateFails(t *testing.T) {
 	m, _ := testMgr(t)
-	_, err := m.Join("", "NOPE99", "", nil, &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "NOPE99", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeRoomNotFound {
 		t.Errorf("code = %v", err)
 	}
@@ -245,7 +245,7 @@ func TestRoomFullAndLateJoinRules(t *testing.T) {
 
 	// Room is now full and started; a third join must fail with
 	// room-started (late-join rule fires before slot search).
-	_, err := m.Join("", "ROOM01", "", nil, &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "ROOM01", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeRoomStarted {
 		t.Errorf("code = %v", err)
 	}
@@ -261,7 +261,7 @@ func TestRoomFullAndLateJoinRules(t *testing.T) {
 	m3, _ := testMgr(t)
 	mustJoin(t, m3, "ROOM03", opts(2, func(o *protocol.RoomOptions) { o.AllowLateJoin = true }), &fakeConn{}, "")
 	mustJoin(t, m3, "ROOM03", nil, &fakeConn{}, "")
-	_, err = m3.Join("", "ROOM03", "", nil, &fakeConn{}, passthrough)
+	_, err = m3.Join("", "", "ROOM03", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeRoomFull {
 		t.Errorf("full started room with lateJoin: code = %v", err)
 	}
@@ -309,7 +309,7 @@ func TestDisconnectPreservesSlot(t *testing.T) {
 	}
 
 	// Slot 0 remains occupied: a fresh join finds the room full/started.
-	_, err := m.Join("", "ROOM01", "", nil, &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "ROOM01", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeRoomStarted {
 		t.Errorf("code = %v", err)
 	}
@@ -342,7 +342,7 @@ func TestResumeToken(t *testing.T) {
 
 	// The old token is dead; with both slots occupied+started this is
 	// a fresh join attempt that must be rejected.
-	_, err := m.Join("", "ROOM01", resA.ResumeToken, nil, &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "ROOM01", resA.ResumeToken, nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeRoomStarted {
 		t.Errorf("stale token treated as resume: %v", err)
 	}
@@ -699,7 +699,7 @@ func TestMaxRoomsWithOpportunisticGC(t *testing.T) {
 	sessA, _ := mustJoin(t, m, "ROOM01", opts(2), a, "")
 	mustJoin(t, m, "ROOM02", opts(2), &fakeConn{name: "b"}, "")
 
-	_, err := m.Join("", "ROOM03", "", opts(2), &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "ROOM03", "", opts(2), &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeTooManyRooms {
 		t.Errorf("over limit: %v", err)
 	}
@@ -708,7 +708,7 @@ func TestMaxRoomsWithOpportunisticGC(t *testing.T) {
 	// the opportunistic sweep.
 	sessA.Room.Disconnect(sessA.PlayerID, a)
 	clock.Advance(2 * time.Minute)
-	if _, err := m.Join("", "ROOM03", "", opts(2), &fakeConn{}, passthrough); err != nil {
+	if _, err := m.Join("", "", "ROOM03", "", opts(2), &fakeConn{}, passthrough); err != nil {
 		t.Errorf("create after sweep failed: %v", err)
 	}
 	if m.RoomCount() != 2 {
@@ -719,14 +719,14 @@ func TestMaxRoomsWithOpportunisticGC(t *testing.T) {
 func TestAppScoping(t *testing.T) {
 	m, _ := testMgr(t)
 	a := &fakeConn{name: "a"}
-	if _, err := m.Join("app1", "ROOM01", "", opts(2), a, passthrough); err != nil {
+	if _, err := m.Join("", "app1", "ROOM01", "", opts(2), a, passthrough); err != nil {
 		t.Fatal(err)
 	}
-	_, err := m.Join("", "ROOM01", "", nil, &fakeConn{}, passthrough)
+	_, err := m.Join("", "", "ROOM01", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeAppMismatch {
 		t.Errorf("app mismatch join: %v", err)
 	}
-	_, err = m.Join("app2", "ROOM01", "", nil, &fakeConn{}, passthrough)
+	_, err = m.Join("", "app2", "ROOM01", "", nil, &fakeConn{}, passthrough)
 	if errCode(t, err) != protocol.ErrCodeAppMismatch {
 		t.Errorf("wrong app join: %v", err)
 	}
@@ -780,7 +780,7 @@ func TestConcurrentChaos(t *testing.T) {
 							o.AllowLateJoin = true
 							o.ClaimAfter = 0
 						})
-						s, err := m.Join("", "CHAOS001", "", create, conn, passthrough)
+						s, err := m.Join("", "", "CHAOS001", "", create, conn, passthrough)
 						if err == nil {
 							sess = s
 						}
@@ -815,4 +815,70 @@ func TestConcurrentChaos(t *testing.T) {
 		}(int64(w))
 	}
 	wg.Wait()
+}
+
+func TestRoomsPerOwner(t *testing.T) {
+	clock := newFakeClock()
+	limits := defaultLimits()
+	limits.MaxRoomsPerOwner = 2
+	m := NewManager(limits, clock.Now)
+	join := func(owner, code string, conn *fakeConn) (*Session, error) {
+		return m.Join(owner, "", code, "", opts(2), conn, passthrough)
+	}
+	connA := &fakeConn{}
+	sessA, err := join("x", "ROOMA1", connA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join("x", "ROOMB1", &fakeConn{}); err != nil {
+		t.Fatal(err)
+	}
+	// Both of x's rooms are in use: a third is refused, another owner's is not.
+	if _, err := join("x", "ROOMC1", &fakeConn{}); errCode(t, err) != protocol.ErrCodeTooManyRooms {
+		t.Fatalf("third room: %v", err)
+	}
+	if _, err := join("y", "ROOMY1", &fakeConn{}); err != nil {
+		t.Fatal(err)
+	}
+	// Joining a room that exists is never counted.
+	if _, err := join("x", "ROOMY1", &fakeConn{}); err != nil {
+		t.Fatal(err)
+	}
+	// A room of x's that nobody is in makes way for its next one.
+	sessA.Room.Leave(sessA.PlayerID, connA)
+	if _, err := join("x", "ROOMC1", &fakeConn{}); err != nil {
+		t.Fatalf("after leaving: %v", err)
+	}
+	if _, err := m.Join("x", "", "ROOMA1", "", nil, &fakeConn{}, passthrough); errCode(t, err) != protocol.ErrCodeRoomNotFound {
+		t.Fatalf("the empty room was not reclaimed: %v", err)
+	}
+	if n := m.RoomCount(); n != 3 {
+		t.Fatalf("rooms = %d, want 3", n)
+	}
+	// Rooms that expire stop counting.
+	clock.Advance(limits.MaxTTL)
+	m.GC()
+	for _, code := range []string{"ROOMD1", "ROOME1"} {
+		if _, err := join("x", code, &fakeConn{}); err != nil {
+			t.Fatalf("%s after GC: %v", code, err)
+		}
+	}
+}
+
+func TestCreateLeaveLoopStaysWithinOwnerLimit(t *testing.T) {
+	clock := newFakeClock()
+	limits := defaultLimits()
+	limits.MaxRoomsPerOwner = 64
+	m := NewManager(limits, clock.Now)
+	for i := 0; i < 5000; i++ {
+		conn := &fakeConn{}
+		sess, err := m.Join("x", "", fmt.Sprintf("LOOP%04d", i), "", opts(2), conn, passthrough)
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		sess.Room.Leave(sess.PlayerID, conn)
+	}
+	if n := m.RoomCount(); n != 64 {
+		t.Fatalf("rooms = %d, want 64", n)
+	}
 }
