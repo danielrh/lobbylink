@@ -613,3 +613,70 @@ func TestRoomNotFoundOverWS(t *testing.T) {
 	send(t, a, `{"type":"claim-slot","code":"GHOST9","playerId":0}`)
 	expectError(t, a, protocol.ErrCodeRoomNotFound)
 }
+
+// joinedPair puts two sockets in one started room and drains the join noise.
+func joinedPair(t *testing.T, ts *httptest.Server, code string) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
+	a := dial(t, ts, okOrigin)
+	send(t, a, `{"type":"join","code":"`+code+`","create":{"maxPlayers":2,"waitUntilFull":true}}`)
+	expect(t, a, protocol.TypeJoined)
+	b := dial(t, ts, okOrigin)
+	send(t, b, `{"type":"join","code":"`+code+`"}`)
+	expect(t, b, protocol.TypeJoined)
+	expect(t, a, protocol.TypePlayerJoined)
+	expect(t, a, protocol.TypeRoomStarted)
+	return a, b
+}
+
+func TestSignalRelayedUnescaped(t *testing.T) {
+	ts, _ := newTestServer(t, nil)
+	a, b := joinedPair(t, ts, "ESC001")
+	b.SetReadLimit(sentMost)
+	// 175 KB of <, > and & would be over 1 MiB with HTML escaping.
+	sdp := strings.Repeat("<>&", 60_000)
+	payload := `{"kind":"offer","sdp":"` + sdp + `"}`
+	send(t, a, `{"type":"signal","to":1,"payload":`+payload+`}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, data, err := b.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > len(payload)+64 {
+		t.Fatalf("relayed signal is %d bytes for a %d-byte payload", len(data), len(payload))
+	}
+	var m srvMsg
+	if err := json.Unmarshal(data, &m); err != nil || string(m.Payload) != payload {
+		t.Fatalf("relayed payload differs (err %v)", err)
+	}
+}
+
+func TestInvalidUTF8Rejected(t *testing.T) {
+	ts, _ := newTestServer(t, nil)
+	a, b := joinedPair(t, ts, "UTF001")
+	send(t, a, "{\"type\":\"signal\",\"to\":1,\"payload\":{\"kind\":\"offer\",\"sdp\":\"\xff\xfe\"}}")
+	expectError(t, a, protocol.ErrCodeInvalidMessage)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, _, err := a.Read(ctx); err == nil {
+		t.Error("invalid UTF-8 did not close the connection")
+	}
+	// B hears that A left, and no signal came before it.
+	if m := recv(t, b); m.Type != protocol.TypePlayerLeft {
+		t.Fatalf("B got %q, want player-left", m.Type)
+	}
+}
+
+func TestSignalTooLargeToRelay(t *testing.T) {
+	ts, _ := newTestServer(t, func(c *config.Config) {
+		c.Security.MaxWSMessageBytes = 2 << 20
+	})
+	a, b := joinedPair(t, ts, "BIG001")
+	send(t, a, `{"type":"signal","to":1,"payload":{"kind":"offer","sdp":"`+strings.Repeat("x", 1<<20)+`"}}`)
+	expectError(t, a, protocol.ErrCodeInvalidMessage)
+	// A small one still goes through, and is the first B sees.
+	send(t, a, `{"type":"signal","to":1,"payload":{"kind":"offer","sdp":"ok"}}`)
+	if m := expect(t, b, protocol.TypeSignal); string(m.Payload) != `{"kind":"offer","sdp":"ok"}` {
+		t.Fatalf("B got payload %s", m.Payload)
+	}
+}

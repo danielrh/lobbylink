@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -20,7 +22,23 @@ const (
 	// lobby drops the transport rather than block when it overflows.
 	outboundQueueSize = 128
 	writeTimeout      = 10 * time.Second
+	// sentMost bounds every message the server sends: the Go and Swift
+	// clients read at most 1 MiB. A signal is measured as it will be
+	// relayed, and refused to its sender when it would not fit.
+	sentMost = 1 << 20
 )
+
+// encode is json.Marshal without HTML escaping: a relayed payload goes
+// out at the size it came in (escaped, each <, > and & is six bytes).
+func encode(msg any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(msg); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
 
 // wsClient adapts one websocket to lobby.Conn. Enqueue never blocks
 // and the send channel is never closed (shutdown is signaled via done),
@@ -93,9 +111,12 @@ func (c *wsClient) writeLoop() {
 }
 
 func (c *wsClient) write(msg any) bool {
-	data, err := json.Marshal(msg)
+	data, err := encode(msg)
 	if err != nil {
 		return false
+	}
+	if len(data) > sentMost {
+		return true // (no client would take it; a signal never gets here)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
 	defer cancel()
@@ -157,6 +178,12 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 			client.Kick(protocol.ErrCodeInvalidMessage, "signaling messages must be text frames")
 			return sess
 		}
+		// A text frame is UTF-8 (RFC 6455): one that is not is never
+		// relayed, since a peer's client must fail the socket on it.
+		if !utf8.Valid(data) {
+			client.Kick(protocol.ErrCodeInvalidMessage, "signaling messages must be valid UTF-8")
+			return sess
+		}
 		// Any inbound message counts as liveness for the silence-based
 		// claim timer, even one that fails validation below.
 		if sess != nil {
@@ -182,6 +209,10 @@ func (s *Server) readLoop(ctx context.Context, client *wsClient, origin string) 
 		case protocol.TypeSignal:
 			if sess == nil {
 				client.Enqueue(protocol.Error{Type: protocol.TypeError, Code: protocol.ErrCodeNotJoined, Message: "join a room before signaling"})
+				continue
+			}
+			if relayed, err := encode(protocol.SignalIn{Type: protocol.TypeSignal, From: sess.PlayerID, Payload: msg.Payload}); err != nil || len(relayed) > sentMost {
+				client.Enqueue(protocol.Error{Type: protocol.TypeError, Code: protocol.ErrCodeInvalidMessage, Message: "signal too large to relay"})
 				continue
 			}
 			if err := sess.Room.Signal(sess.PlayerID, client, *msg.To, msg.Payload); err != nil {
